@@ -21,6 +21,12 @@ pip install ovos-media-output-plugin-kodi
 It plays the address it is given and fetches it itself, from the middle when asked to, and can be paused, stopped and turned up
 and down. Home Assistant and its Kodi integration aren't needed.
 
+**Its own channels.** If your Kodi has television – a tuner, Tvheadend, IPTV – [ovos-skill-tv](https://github.com/emkay-voice/ovos-skill-tv)
+knows its channels: "show DR1 in the living room", "what is on DR1?". They can only be seen on that Kodi.
+
+**Your films and series.** "Play Matador" starts the first episode you haven't seen, and a film goes on from where you left it. That, too,
+is on the Kodi whose library it is in.
+
 The password is kept on the device and goes to Kodi over plain http on your own network, which is what Kodi offers.
 
 ## Configuration

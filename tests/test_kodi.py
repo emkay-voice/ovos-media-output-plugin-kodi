@@ -12,6 +12,7 @@ from ovos_media_output_plugin_kodi import KodiOutputs, addresses, clock
 
 class PretendKodi:
     def __init__(self, user=""):
+        self.pvr, self.seen = True, 0
         self.asked, self.playing, self.speed, self.volume, self.user = [], None, 0, 50, user
         kodi = self
 
@@ -43,10 +44,26 @@ class PretendKodi:
             return {"result": {"speed": self.speed}}
         if method == "Player.GetItem":
             return {"result": {"item": {"title": "Film", "artist": ["Someone"], "album": ""}}}
-        if method == "Player.Open":
+        if method == "PVR.GetChannels":
+            if not self.pvr:
+                return {"error": {"code": -32100, "message": "Failed to execute method."}}       # as Kodi says without one
+            return {"result": {"channels": [
+                {"channelid": 1, "label": "DR1", "channelnumber": 1, "broadcastnow": {
+                    "title": "TV Avisen", "starttime": "2026-12-27 16:16:13", "endtime": "2026-12-27 17:16:13"}, "broadcastnext": None},
+                {"channelid": 3, "label": "DR2", "channelnumber": 2}]}}
+        if method == "VideoLibrary.GetMovies":
+            return {"result": {"movies": [{"movieid": 7, "label": "Midt om natten", "year": 1984}]}}
+        if method == "VideoLibrary.GetTVShows":
+            return {"result": {"limits": {"total": 1}, "tvshows": [{"tvshowid": 2, "label": "Matador", "year": 0}]}}
+        if method == "VideoLibrary.GetEpisodes":
+            return {"result": {"episodes": [{"episodeid": 9, "season": 0, "playcount": 0}, {"episodeid": 10, "season": 1, "playcount": 1},
+                                            {"episodeid": 11, "season": 1, "playcount": self.seen}]}}
+        if method == "Player.Open" and "file" in params["item"]:
             if "bad" in params["item"]["file"]:
                 return {"error": {"code": -32602, "message": "Invalid params."}}
             self.playing, self.speed = params["item"]["file"], 1
+        elif method == "Player.Open":
+            self.playing, self.speed = params["item"], 1
         if method == "Player.PlayPause":
             self.speed = int(params["play"])
         if method == "Player.Stop":
@@ -121,3 +138,33 @@ def test_a_password():
 
 def test_no_kodis_is_no_fault():
     assert KodiOutputs({}, poll=False).status()["ok"]
+
+
+def test_its_own_channels_films_and_series(kodi):
+    out = outputs(kodi)
+    assert out.channels(kodi.host) == [
+        {"id": "channel:1", "name": "DR1", "number": 1, "now": {"title": "TV Avisen", "start": 1798388173, "end": 1798391773}},
+        {"id": "channel:3", "name": "DR2", "number": 2}]
+    assert out.library(kodi.host) == [{"id": "film:7", "title": "Midt om natten", "kind": "film", "year": 1984},
+                                      {"id": "series:2", "title": "Matador", "kind": "series", "year": None}]
+    for item, opened in (("channel:3", {"item": {"channelid": 3}}), ("film:7", {"item": {"movieid": 7}, "options": {"resume": True}}),
+                         ("series:2", {"item": {"episodeid": 11}, "options": {"resume": True}})):         # the first not seen
+        out.play_item(kodi.host, item, {})
+        assert kodi.asked[-1] == ("Player.Open", opened)
+    kodi.seen = 1                                             # all seen: from the first, and no specials
+    out.play_item(kodi.host, "series:2", {})
+    assert kodi.asked[-1][1]["item"] == {"episodeid": 10}
+    with pytest.raises(OutputError):
+        out.play_item(kodi.host, "file:/etc/passwd", {})
+
+
+def test_they_are_not_asked_for_every_time(kodi):
+    out = outputs(kodi)
+    out.refresh()
+    assert [m for m, _ in kodi.asked].count("VideoLibrary.GetMovies") == 1
+
+
+def test_without_a_tuner(kodi):
+    kodi.pvr = False
+    out = outputs(kodi)
+    assert out.channels(kodi.host) == [] and out.library(kodi.host) and out.status()["ok"]

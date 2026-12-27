@@ -2,7 +2,8 @@
 
 A Kodi on the network – LibreELEC and OSMC on a Raspberry Pi, CoreELEC, a PC, an
 Android TV box – plays the address it is given, asked with its own JSON-RPC over
-HTTP. In Kodi: Settings → Services → Control → Allow remote control via HTTP.
+HTTP. It also tells which television channels Kodi has itself (its PVR: a tuner, Tvheadend, IPTV) with what is on,
+and which films and series are in its library, and plays them. In Kodi: Settings → Services → Control → Allow remote control via HTTP.
 Those that announce themselves (zeroconf) are found; others are given by address.
 
 Configuration (the manager's "plugins": {"kodi": {...}}):
@@ -14,6 +15,8 @@ from __future__ import annotations
 
 import re
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import requests
@@ -25,6 +28,10 @@ SERVICE = "_xbmc-jsonrpc-h._tcp.local."
 POLL_SECONDS = 15
 #: Kodi is on the same network: it answers at once, or it is off
 TIMEOUT = 4
+#: how often its channels (for what is on) and its library are asked for again (seconds)
+CHANNELS_SECONDS, LIBRARY_SECONDS = 300, 3600
+#: more than this isn't told: it all goes over the bus
+MOST_CHANNELS, MOST_TITLES = 500, 5000
 
 
 def addresses(text: Any) -> list[str]:
@@ -35,6 +42,20 @@ def addresses(text: Any) -> list[str]:
         if re.fullmatch(r"[\w.-]+(:\d{1,5})?", part):
             found.append(part if ":" in part else f"{part}:{PORT}")
     return list(dict.fromkeys(found))
+
+
+def when(text: Any) -> Optional[int]:
+    """Kodi's "2026-12-27 19:00:00" (UTC) as seconds since 1970."""
+    try:
+        return int(datetime.strptime(str(text)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+def broadcast(b: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(b, dict) or not b.get("title"):
+        return None
+    return {"title": b["title"], "start": when(b.get("starttime")), "end": when(b.get("endtime"))}
 
 
 def clock(seconds: float) -> dict[str, int]:
@@ -51,6 +72,7 @@ class KodiOutputs(OutputPlugin):
         self.lock = threading.Lock()
         self.found: dict[str, str] = {}           # host:port -> name, from the network
         self.kodis: dict[str, dict[str, Any]] = {}  # host:port -> {"name", "state", "volume"}
+        self.own: dict[str, dict[str, Any]] = {}  # host:port -> {"channels", "library", and when they were asked for}
         self.stopping = threading.Event()
         self.zconf = None
         if poll:
@@ -88,7 +110,7 @@ class KodiOutputs(OutputPlugin):
             self.stopping.wait(POLL_SECONDS)
 
     def refresh(self) -> None:
-        now = {}
+        now, own_changed = {}, False
         for host, name in self._hosts().items():
             before = self.kodis.get(host) or {}
             try:
@@ -96,12 +118,70 @@ class KodiOutputs(OutputPlugin):
                 label = name or before.get("name") or \
                     (self.ask(host, "XBMC.GetInfoLabels", {"labels": ["System.FriendlyName"]}) or {}).get("System.FriendlyName") or "Kodi"
                 now[host] = {"name": label, "state": self._doing(host)[0], "volume": round((about.get("volume") or 0) / 100, 2)}
+                own_changed = self._refresh_own(host) or own_changed
             except OutputError as e:
                 now[host] = {"name": name or before.get("name") or host, "state": "unavailable", "volume": None, "error": str(e)}
-        changed = now != self.kodis
+        changed = now != self.kodis or own_changed
         self.kodis = now
         if changed:
             self.on_changed()
+
+    def _refresh_own(self, host: str) -> bool:
+        """Its channels and library, when they are old. True: there are others than before."""
+        own = self.own.setdefault(host, {"channels": [], "library": [], "channels_at": None, "library_at": None})
+        now, before = time.monotonic(), ([c["name"] for c in own["channels"]], [x["id"] for x in own["library"]])
+        for what, seconds, ask in (("channels", CHANNELS_SECONDS, self._ask_channels), ("library", LIBRARY_SECONDS, self._ask_library)):
+            if own[what + "_at"] is None or now - own[what + "_at"] > seconds:
+                own[what + "_at"] = now
+                try:
+                    own[what] = ask(host)
+                except OutputError as e:          # no PVR, or not ready yet
+                    LOG.debug(f"kodi: {host} {what}: {e}")
+                    own[what] = []
+        return before != ([c["name"] for c in own["channels"]], [x["id"] for x in own["library"]])
+
+    def _ask_channels(self, host: str) -> list[dict[str, Any]]:
+        answer = self.ask(host, "PVR.GetChannels", {
+            "channelgroupid": "alltv", "properties": ["channelnumber", "broadcastnow", "broadcastnext"], "limits": {"start": 0, "end": MOST_CHANNELS}})
+        found = []
+        for c in (answer or {}).get("channels") or []:
+            item = {"id": f"channel:{c['channelid']}", "name": c.get("channel") or c.get("label") or "", "number": c.get("channelnumber")}
+            item.update({k: b for k, b in (("now", broadcast(c.get("broadcastnow"))), ("next", broadcast(c.get("broadcastnext")))) if b})
+            found.append(item)
+        return found
+
+    def _ask_library(self, host: str) -> list[dict[str, Any]]:
+        limits, found = {"start": 0, "end": MOST_TITLES}, []
+        for method, key, id_, kind in (("VideoLibrary.GetMovies", "movies", "movieid", "film"),
+                                       ("VideoLibrary.GetTVShows", "tvshows", "tvshowid", "series")):
+            answer = self.ask(host, method, {"properties": ["year"], "limits": limits})
+            found += [{"id": f"{kind}:{x[id_]}", "title": x["label"], "kind": kind, "year": x.get("year") or None}
+                      for x in (answer or {}).get(key) or [] if x.get("label")]
+        return found
+
+    def channels(self, output_id: str) -> list[dict[str, Any]]:
+        return (self.own.get(output_id) or {}).get("channels") or []
+
+    def library(self, output_id: str) -> list[dict[str, Any]]:
+        return (self.own.get(output_id) or {}).get("library") or []
+
+    def play_item(self, output_id: str, item: str, meta: dict[str, Any]) -> None:
+        host = self._known(output_id)
+        kind, _, number = str(item).partition(":")
+        if not number.isdigit() or kind not in ("channel", "film", "series"):
+            raise OutputError("invalid", str(item))
+        if kind == "series":                      # the next one not seen, else from the beginning
+            answer = self.ask(host, "VideoLibrary.GetEpisodes", {
+                "tvshowid": int(number), "properties": ["playcount", "season"], "sort": {"method": "episode", "order": "ascending"}}) or {}
+            episodes = [e for e in answer.get("episodes") or [] if e.get("season")] or answer.get("episodes") or []       # no specials
+            if not episodes:
+                raise OutputError("not_found", item)
+            what = {"episodeid": next((e for e in episodes if not e.get("playcount")), episodes[0])["episodeid"]}
+        else:
+            what = {"channelid": int(number)} if kind == "channel" else {"movieid": int(number)}
+        # a film or an episode goes on from where it was left; a channel is live
+        self.ask(host, "Player.Open", {"item": what, **({} if kind == "channel" else {"options": {"resume": True}})})
+        self.kodis[host]["state"] = "playing"
 
     # ---- one Kodi ----------------------------------------------------------------
     def ask(self, host: str, method: str, params: Optional[dict] = None) -> Any:
