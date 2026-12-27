@@ -29,13 +29,38 @@ is on the Kodi whose library it is in.
 
 The password is kept on the device and goes to Kodi over plain http on your own network, which is what Kodi offers.
 
-## Configuration
+## Without the control panel
 
-In the manager's `plugins`, if you don't use the control panel:
+The settings are in `~/.config/mycroft/mycroft.conf`, under `PHAL` → `ovos-PHAL-plugin-media-output` → `plugins` → `kodi`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `hosts` | `""` | Kodi's address; more with commas between. Most are found by themselves |
+| `user` | `""` | If Kodi wants one |
+| `password` | `""` | And its password |
+| `enabled` | `true` | The plugin itself. `false` turns it off |
+
+For example, a Kodi that isn't found by itself:
 
 ```json
-"plugins": {"kodi": {"hosts": "192.168.1.30:8080", "user": "kodi", "password": "..."}}
+{
+  "PHAL": {
+    "ovos-PHAL-plugin-media-output": {
+      "plugins": {
+        "kodi": {
+          "hosts": "192.168.1.30:8080",
+          "user": "kodi",
+          "password": "YOUR-PASSWORD"
+        }
+      }
+    }
+  }
+}
 ```
+
+If `mycroft.conf` already has a `PHAL` part, put this inside it. Restart OpenVoiceOS afterwards.
+
+What the control panel sets goes over what is in the file.
 
 ## Questions and ideas
 
